@@ -1,5 +1,6 @@
 import os
 import json
+import time
 import logging
 from fastmcp import FastMCP
 from dotenv import load_dotenv
@@ -29,39 +30,55 @@ else:
 # Initialize FastMCP server
 mcp = FastMCP("DigiKey MCP Server")
 
+# Cached OAuth2 token state. DigiKey client-credentials tokens are short-lived
+# (expires_in ~600s), so we track the expiry and refresh on demand instead of
+# fetching a single token at startup.
+_token_state = {"access_token": None, "expires_at": 0.0}
+
 def get_access_token():
-    """Get OAuth2 access token from DigiKey."""
+    """Fetch a fresh OAuth2 access token from DigiKey and cache it with its expiry."""
     # Check if credentials are loaded
     if not CLIENT_ID or not CLIENT_SECRET:
         raise ValueError("CLIENT_ID and CLIENT_SECRET must be set in .env file")
-    
+
     data = {
         "grant_type": "client_credentials",
         "client_id": CLIENT_ID,
         "client_secret": CLIENT_SECRET,
     }
     headers = {"Content-Type": "application/x-www-form-urlencoded"}
-    
+
     endpoint = "SANDBOX" if USE_SANDBOX else "PRODUCTION"
     logger.info(f"Requesting token from {endpoint} with CLIENT_ID: {CLIENT_ID[:10]}...")
     resp = requests.post(TOKEN_URL, data=data, headers=headers)
-    
+
     if resp.status_code != 200:
         logger.error(f"OAuth error: {resp.status_code} - {resp.text}")
         resp.raise_for_status()
-    
-    logger.info("Successfully obtained access token")
-    return resp.json()["access_token"]
+
+    payload = resp.json()
+    _token_state["access_token"] = payload["access_token"]
+    # Refresh 60s before the real expiry to avoid edge-of-expiry 401s.
+    expires_in = int(payload.get("expires_in", 600))
+    _token_state["expires_at"] = time.time() + expires_in - 60
+    logger.info(f"Successfully obtained access token (expires in {expires_in}s)")
+    return _token_state["access_token"]
+
+def _valid_token():
+    """Return a non-expired access token, refreshing it if needed."""
+    if not _token_state["access_token"] or time.time() >= _token_state["expires_at"]:
+        return get_access_token()
+    return _token_state["access_token"]
 
 # Get access token at startup
 logger.info("=== STARTING DIGIKEY MCP SERVER ===")
-access_token = get_access_token()
+get_access_token()
 logger.info("=== SERVER READY ===")
 
 def _get_headers(customer_id: str = "0"):
     """Get standard headers for DigiKey API requests."""
     return {
-        "Authorization": f"Bearer {access_token}",
+        "Authorization": f"Bearer {_valid_token()}",
         "X-DIGIKEY-Client-Id": CLIENT_ID,
         "Content-Type": "application/json",
         "X-DIGIKEY-Locale-Site": "US",
@@ -77,16 +94,25 @@ def _make_request(method: str, url: str, headers: dict, data: dict = None) -> di
     if data:
         logger.debug(f"Request body: {json.dumps(data, indent=2)}")
     
-    if method.upper() == "GET":
-        resp = requests.get(url, headers=headers)
-    else:
-        resp = requests.post(url, headers=headers, json=data)
-    
+    def _send():
+        if method.upper() == "GET":
+            return requests.get(url, headers=headers)
+        return requests.post(url, headers=headers, json=data)
+
+    resp = _send()
+
+    # Safety net: if the token was revoked/expired despite our expiry tracking,
+    # force a refresh and retry the request once.
+    if resp.status_code == 401:
+        logger.warning("Received 401; refreshing access token and retrying once")
+        headers["Authorization"] = f"Bearer {get_access_token()}"
+        resp = _send()
+
     logger.info(f"Response status: {resp.status_code}")
     if resp.status_code != 200:
         logger.error(f"API error: {resp.status_code} - {resp.text}")
         resp.raise_for_status()
-    
+
     return resp.json()
 
 @mcp.tool()
