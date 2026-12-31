@@ -121,9 +121,9 @@ get_product_pricing("296-8875-1-ND", requested_quantity=100)
 product_details("296-8875-1-ND", raw=True)
 ```
 
-## Changes from bengineer19/digikey_mcp
+## Changes
 
-This is a maintained fork of [bengineer19/digikey_mcp](https://github.com/bengineer19/digikey_mcp). Fixes:
+Fixes:
 - `USE_SANDBOX` was inverted: `USE_SANDBOX=false` sent requests to the sandbox. Leaving it unset still means production.
 - The OAuth token was fetched once at startup and never renewed, so every call failed with 401 after about 10 minutes. It now renews before expiry and retries once on 401.
 - `keyword_search` filters (`manufacturer_id`, `category_id`, `search_options`) were sent under field names DigiKey ignores, so results were unfiltered. They now go in `FilterOptionsRequest`.
