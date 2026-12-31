@@ -25,9 +25,9 @@ RAW_RESPONSES=false
 ```
 
 - `USE_SANDBOX=true` uses DigiKey's sandbox environment for testing. Anything else (or leaving it out) uses production.
-- `RAW_RESPONSES=true` makes every tool return DigiKey's unmodified JSON by default, as the original version of this server did. See [Response size](#response-size).
+- `RAW_RESPONSES=true` makes every tool return DigiKey's unmodified JSON by default, as earlier versions of this server did. See [Response size](#response-size).
 
-The OAuth token is fetched on the first tool call and renewed automatically before it expires.
+The OAuth token is fetched on the first tool call and renewed automatically before it expires. If `CLIENT_ID` or `CLIENT_SECRET` is missing, the server still starts and each tool call returns an error saying so.
 
 ### 3. Run the server
 ```bash
@@ -42,17 +42,17 @@ To get the full response instead:
 - pass `raw=True` to any tool for a single call, or
 - set `RAW_RESPONSES=true` in `.env` to make it the default for every tool.
 
-List tools (`search_manufacturers`, `search_categories`, `search_product_substitutions`) also take a `limit`; pass `null`/`None` to return every match.
+List tools (`search_manufacturers`, `search_categories`, `search_product_substitutions`) also take a `limit`; pass `null`/`None` to return every match. For example, `search_manufacturers(limit=None)` returns all ~3,500 manufacturers (about 145,000 characters).
 
 ## Available Tools
 
-Every tool also accepts `raw` (see above).
+Every tool also accepts `raw` (see above). IDs (`manufacturer_id`, `category_id`, `customer_id`) may be given as numbers or strings. Arguments are checked before calling DigiKey; an invalid value (e.g. `limit=100`, an unknown sort field or search option) returns an error listing the allowed values.
 
 ### Search Methods
 - `keyword_search(keywords, limit=5, offset=0, manufacturer_id=None, category_id=None, search_options=None, sort_field=None, sort_order="Ascending")` - Search products by keyword or part number. `limit` is 1-50 (DigiKey's maximum); use `offset` to page.
 - `search_manufacturers(name=None, limit=50)` - Find manufacturer IDs by name; without a name, lists all manufacturers.
-- `search_categories(name=None, limit=50)` - Find category IDs by name (matches anywhere in the category path, e.g. "ceramic capacitors"); without a name, lists the top-level categories.
-- `search_product_substitutions(product_number, limit=10, in_stock_only=False)` - DigiKey's listed substitutes for a part.
+- `search_categories(name=None, limit=50)` - Find category IDs by name (every word must appear somewhere in the category path, e.g. "ceramic capacitors"); without a name, lists the top-level categories. Use `get_category_by_id` or `raw=True` for subcategories.
+- `search_product_substitutions(product_number, limit=10, in_stock_only=False)` - DigiKey's listed substitutes for a part. Check each against its datasheet: "Similar" substitutes may differ in pinout or ratings.
 
 ### Product Details
 - `product_details(product_number, manufacturer_id=None, customer_id="0")` - Full product information, including parameters and price breaks.
@@ -129,27 +129,39 @@ Fixes:
 - `keyword_search` filters (`manufacturer_id`, `category_id`, `search_options`) were sent under field names DigiKey ignores, so results were unfiltered. They now go in `FilterOptionsRequest`.
 - `get_product_pricing` called an endpoint that doesn't exist (404). It now uses `pricingbyquantity`.
 - Part numbers containing `/` or `#` broke the request URL.
-- Requests had no timeout.
+- Requests had no timeout; they now time out after 30 seconds.
 - The client ID is no longer written to the log.
+- Missing credentials crashed the server at startup; the error is now returned by each tool call.
+- DigiKey's error messages were hidden behind a bare HTTP status; they are now passed back, including the Retry-After time on rate limits.
 
 Changes in behaviour:
 - Responses are trimmed by default (see [Response size](#response-size)); `raw=True` or `RAW_RESPONSES=true` restores the full responses.
 - `search_manufacturers` and `search_categories` take an optional `name` to search by.
+- `search_manufacturers` returns at most 50 manufacturers by default (it used to return all of them); pass `limit=None` for all.
+- `search_categories` without a name returns only the top-level categories (it used to return the full tree); pass `raw=True` for the full tree.
 - `search_product_substitutions` no longer takes `search_options` or `exclude_marketplace`: DigiKey's substitutions endpoint ignores both (and `limit`), so they never had any effect. `limit` and the new `in_stock_only` are applied by the server instead.
-- Search option names follow DigiKey v4 (`RohsCompliant`, not `RoHSCompliant`; matching is case-insensitive). `LeadFree` no longer exists in v4.
+- Search option names follow DigiKey v4 (`RohsCompliant`, not `RoHSCompliant`; matching is case-insensitive). `LeadFree` no longer exists in v4. `search_options` takes a list, or a comma-separated string as before.
+
+Additions:
+- `raw` parameter on every tool and the `RAW_RESPONSES` setting.
+- `offset` on `keyword_search`, for paging through results.
+- `manufacturer_id` on `get_product_pricing`, for ambiguous part numbers.
+- `in_stock_only` on `search_product_substitutions`.
+- Numeric IDs are accepted as well as strings, and arguments are validated with clear errors.
 
 ## Claude Desktop Integration
 
-Add this to your Claude Desktop config (`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS):
+Add this to your Claude Desktop config (`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, `%APPDATA%\Claude\claude_desktop_config.json` on Windows):
 
 ```json
 {
   "mcpServers": {
     "digikey": {
       "command": "uv",
-      "args": ["run", "python", "digikey_mcp_server.py"],
-      "cwd": "/path/to/project"
+      "args": ["--directory", "/path/to/project", "run", "python", "digikey_mcp_server.py"]
     }
   }
 }
-``` 
+```
+
+Claude Desktop doesn't support a `cwd` setting, so the project folder is passed to `uv` with `--directory`. If `uv` isn't found, use its full path (`which uv`). The `.env` file is read from the folder containing `digikey_mcp_server.py`.
